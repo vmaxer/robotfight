@@ -1,6 +1,6 @@
 // Robot Fight: a small fighting game in Brim, a dialect of C.
 // Press Ctrl+Space in Orbiton to build, or press it twice in rapid succession to build and run.
-// Brim extras used here: const NAME = value, defer, or, cstr and for-each loops and println.
+// Brim extras used here: const NAME = value, defer, or, cstr and for-each loops.
 
 #include <SDL3/SDL.h>
 #include <fluidsynth.h>
@@ -307,6 +307,8 @@ static void load_music(void)
 
 static void music_start(void)
 {
+    const char* no_drivers[] = { NULL };
+    fluid_audio_driver_register(no_drivers);
     settings = new_fluid_settings();
     fluid_settings_setnum(settings, "synth.sample-rate", RATE);
     fluid_settings_setnum(settings, "synth.gain", 0.55);
@@ -426,9 +428,6 @@ static void reset(void)
         SDL_ResumeAudioStreamDevice(stream);
     intro = 100;
     hits = hats_thrown = 0;
-    println("Fighting the robot as a {{cloth_names[looks[0].cloth]}} {{outfit_names[looks[0].outfit]}} with {{accessory_names[looks[0].accessory]}}!");
-    if (player_count == 2)
-        println("Player 2 is a {{cloth_names[looks[1].cloth]}} {{outfit_names[looks[1].outfit]}} with {{accessory_names[looks[1].accessory]}}!");
 }
 
 static bool raging(void)
