@@ -1240,7 +1240,38 @@ static void draw_choosing(void)
         draw_icon(look_at(i), x, y);
     }
     color(200, 190, 220);
-    centered("Arrows: choose  Enter: fight  Esc: quit", H - 10);
+    centered("Arrows/stick: choose  Enter/A: fight", H - 10);
+}
+
+static void move_pick(int dx, int dy);
+
+static int stick_x, stick_y;
+
+static void stick_pick(int axis, int value)
+{
+    int* held = axis == 0 ? &stick_x : &stick_y;
+    int dir = value > 16000 ? 1 : value < -16000 ? -1 : SDL_abs(value) < 8000 ? 0 : *held;
+    if (dir != *held && dir != 0 && state == CHOOSING) {
+        if (axis == 0)
+            move_pick(dir, 0);
+        else
+            move_pick(0, dir);
+    }
+    *held = dir;
+}
+
+static void hat_pick(int hat)
+{
+    if (state != CHOOSING)
+        return;
+    if (hat & SDL_HAT_UP)
+        move_pick(0, -1);
+    else if (hat & SDL_HAT_DOWN)
+        move_pick(0, 1);
+    else if (hat & SDL_HAT_LEFT)
+        move_pick(-1, 0);
+    else if (hat & SDL_HAT_RIGHT)
+        move_pick(1, 0);
 }
 
 static void move_pick(int dx, int dy)
@@ -1276,7 +1307,7 @@ int main(void)
     defer music_stop();
 
     SDL_Window* window = NULL;
-    SDL_CreateWindowAndRenderer("Robot Fight", W * 3, H * 3, SDL_WINDOW_RESIZABLE, &window, &ren) or return fail("SDL_CreateWindowAndRenderer");
+    SDL_CreateWindowAndRenderer("Robot Fight", W * 3, H * 3, SDL_WINDOW_RESIZABLE | SDL_WINDOW_FULLSCREEN, &window, &ren) or return fail("SDL_CreateWindowAndRenderer");
     defer SDL_DestroyWindow(window);
     defer SDL_DestroyRenderer(ren);
     SDL_SetRenderLogicalPresentation(ren, W, H, SDL_LOGICAL_PRESENTATION_LETTERBOX);
@@ -1288,6 +1319,12 @@ int main(void)
     {
         if (pad)
             SDL_CloseGamepad(pad);
+    }
+    SDL_Joystick* joy = NULL;
+    defer
+    {
+        if (joy)
+            SDL_CloseJoystick(joy);
     }
 
     pick = SDL_rand(GRID * GRID);
@@ -1308,6 +1345,21 @@ int main(void)
             } else if (event.type == SDL_EVENT_GAMEPAD_REMOVED && pad && SDL_GetGamepadID(pad) == event.gdevice.which) {
                 SDL_CloseGamepad(pad);
                 pad = NULL;
+            } else if (event.type == SDL_EVENT_JOYSTICK_ADDED && !joy && !SDL_IsGamepad(event.jdevice.which)) {
+                joy = SDL_OpenJoystick(event.jdevice.which);
+            } else if (event.type == SDL_EVENT_JOYSTICK_REMOVED && joy && SDL_GetJoystickID(joy) == event.jdevice.which) {
+                SDL_CloseJoystick(joy);
+                joy = NULL;
+            } else if (event.type == SDL_EVENT_JOYSTICK_AXIS_MOTION && joy && event.jaxis.which == SDL_GetJoystickID(joy) && event.jaxis.axis < 2) {
+                stick_pick(event.jaxis.axis, event.jaxis.value);
+            } else if (event.type == SDL_EVENT_JOYSTICK_HAT_MOTION && joy && event.jhat.which == SDL_GetJoystickID(joy)) {
+                hat_pick(event.jhat.value);
+            } else if (event.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN && joy && event.jbutton.which == SDL_GetJoystickID(joy)) {
+                if (state == CHOOSING)
+                    reset();
+            } else if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
+                if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX || event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY)
+                    stick_pick(event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX ? 0 : 1, event.gaxis.value);
             } else if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
                 int button = event.gbutton.button;
                 if (state == CHOOSING) {
@@ -1321,6 +1373,8 @@ int main(void)
                         move_pick(1, 0);
                     else if (button == SDL_GAMEPAD_BUTTON_SOUTH || button == SDL_GAMEPAD_BUTTON_START)
                         reset();
+                    else if (button == SDL_GAMEPAD_BUTTON_BACK)
+                        player_count = 3 - player_count;
                 } else if (state == PLAYING) {
                     if (button == SDL_GAMEPAD_BUTTON_START)
                         toggle_pause();
@@ -1429,6 +1483,8 @@ int main(void)
             shake_y = (SDL_randf() - 0.5f) * shake;
         }
 
+        SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+        SDL_RenderClear(ren);
         if (state == CHOOSING) {
             draw_choosing();
         } else {
