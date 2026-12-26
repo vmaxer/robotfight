@@ -1741,9 +1741,6 @@ int main(void)
 {
     SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD) or return fail("SDL_Init");
     defer SDL_Quit();
-    music_start();
-    defer music_stop();
-
     SDL_Window* window = NULL;
     SDL_CreateWindowAndRenderer("Robot Fight", W * 3, H * 3, SDL_WINDOW_RESIZABLE | SDL_WINDOW_FULLSCREEN, &window, &ren) or return fail("SDL_CreateWindowAndRenderer");
     defer SDL_DestroyWindow(window);
@@ -1751,7 +1748,10 @@ int main(void)
     SDL_SetRenderLogicalPresentation(ren, W, H, SDL_LOGICAL_PRESENTATION_LETTERBOX);
     SDL_SetRenderVSync(ren, 1);
     SDL_HideCursor();
+    SDL_RenderPresent(ren);
 
+    music_start();
+    defer music_stop();
     defer close_pads();
 
     picks[0] = SDL_rand(GRID * GRID);
