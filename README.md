@@ -10,5 +10,5 @@ Brim, SDL3, Game Music Emu (libgme) for the music, and FluidSynth with a GM soun
 
 ### General info
 
-* Version: 1.2.2
+* Version: 1.2.3
 * License: BSD-3 for the project, but CC0 for the music, see `music/LICENSE`.
