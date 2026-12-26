@@ -20,6 +20,8 @@ const ROBOT_H = 9 * CELL;
 const GRID = 6;
 const CELL_SIZE = 22;
 const COLORS = 12;
+const MAX_PADS = 8;
+const END_DELAY = 45;
 
 typedef struct {
     float x, y, vx, vy, spin;
@@ -73,6 +75,29 @@ typedef struct {
     int skin, outfit, cloth, accessory;
 } Look;
 
+typedef struct {
+    SDL_JoystickID id;
+    SDL_Gamepad* pad;
+    SDL_Joystick* joy;
+    int stick_x, stick_y;
+    Uint8 hat;
+} Pad;
+
+enum { NOBODY,
+    WASD,
+    ARROWS,
+    FIRST_PAD };
+enum { UP,
+    DOWN,
+    LEFT,
+    RIGHT,
+    JUMP,
+    HAT,
+    LEAVE,
+    START,
+    CHOOSE,
+    PLAYERS };
+
 static SDL_Renderer* ren;
 static Player players[2];
 static Robot robot;
@@ -81,9 +106,12 @@ static Shot hats[MAX_HATS];
 static Bit bits[MAX_BITS];
 static float shake, shake_x, shake_y;
 static int state, intro, frame, hats_thrown, hits;
-static int pick, player_count = 1;
-static Look look, looks[2];
+static int picks[2], player_count = 1;
+static Look looks[2];
 static bool paused;
+static Pad pads[MAX_PADS];
+static int slots[2], last_device = ARROWS, ended;
+static bool ready[2];
 
 static const Uint8 skin_colors[COLORS][3] = {
     { 255, 226, 200 },
@@ -412,8 +440,8 @@ static void reset(void)
     int robot_hp = player_count == 2 ? 150 : 100;
     players[0] = (Player) { .x = 30, .y = FLOOR - 30, .hp = 100, .shown_hp = 100, .jumps = 2, .facing_right = true, .grounded = true };
     players[1] = (Player) { .x = 90, .y = FLOOR - 30, .hp = 100, .shown_hp = 100, .jumps = 2, .facing_right = true, .grounded = true };
-    looks[0] = look;
-    looks[1] = look_at((pick + GRID * GRID / 2) % (GRID * GRID));
+    for (int i = 0; i < 2; i++)
+        looks[i] = look_at(picks[i]);
     robot = (Robot) { .x = 250, .y = FLOOR - ROBOT_H, .tx = 250, .hp = robot_hp, .max_hp = robot_hp, .shown_hp = (float)robot_hp, .timer = 60, .jumps = 2, .grounded = true };
     for (Shot* s : stars)
         s->alive = false;
@@ -552,34 +580,60 @@ static void hurt_player(Player* p, int damage, float from_x)
     sound(DRUMS, 57, 70);
 }
 
-static void update_player(Player* p, const bool* keys, SDL_Gamepad* pad, int scheme)
+static bool is_keys(int device)
 {
+    return device == WASD || device == ARROWS;
+}
+
+static int owner(int device)
+{
+    if (player_count == 1)
+        return 0;
+    for (int i = 0; i < 2; i++)
+        if (slots[i] == device)
+            return i;
+    if (is_keys(device) && slots[0] != NOBODY && slots[1] != NOBODY) {
+        for (int i = 0; i < 2; i++)
+            if (is_keys(slots[i]))
+                return i;
+    }
+    return -1;
+}
+
+static float pad_x(const Pad* p)
+{
+    if (p->pad)
+        return (float)SDL_GetGamepadButton(p->pad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT) - (float)SDL_GetGamepadButton(p->pad, SDL_GAMEPAD_BUTTON_DPAD_LEFT) + (float)SDL_GetGamepadAxis(p->pad, SDL_GAMEPAD_AXIS_LEFTX) / 32767.0f;
+    return (float)SDL_GetJoystickAxis(p->joy, 0) / 32767.0f + (p->hat & SDL_HAT_RIGHT ? 1 : 0) - (p->hat & SDL_HAT_LEFT ? 1 : 0);
+}
+
+static bool pad_down(const Pad* p)
+{
+    if (p->pad)
+        return SDL_GetGamepadButton(p->pad, SDL_GAMEPAD_BUTTON_DPAD_DOWN) || SDL_GetGamepadAxis(p->pad, SDL_GAMEPAD_AXIS_LEFTY) > 20000;
+    return SDL_GetJoystickAxis(p->joy, 1) > 20000 || p->hat & SDL_HAT_DOWN;
+}
+
+static void update_player(int player, const bool* keys)
+{
+    Player* p = &players[player];
     if (p->hp <= 0)
         return;
-    bool left, right, down;
-    switch (scheme) {
-    case 1:
-        left = keys[SDL_SCANCODE_A];
-        right = keys[SDL_SCANCODE_D];
-        down = keys[SDL_SCANCODE_LSHIFT];
-    case 2:
-        left = keys[SDL_SCANCODE_LEFT];
-        right = keys[SDL_SCANCODE_RIGHT];
-        down = keys[SDL_SCANCODE_DOWN];
-    default:
-        left = keys[SDL_SCANCODE_LEFT] || keys[SDL_SCANCODE_A];
-        right = keys[SDL_SCANCODE_RIGHT] || keys[SDL_SCANCODE_D];
-        down = keys[SDL_SCANCODE_DOWN];
-    }
     float dx = 0;
-    if (left)
-        dx -= 1;
-    if (right)
-        dx += 1;
-    if (pad) {
-        dx += (float)SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT) - (float)SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_LEFT);
-        dx += (float)SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX) / 32767.0f;
-        down = down || SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_DOWN);
+    bool down = false;
+    if (owner(WASD) == player) {
+        dx += (float)keys[SDL_SCANCODE_D] - (float)keys[SDL_SCANCODE_A];
+        down = keys[SDL_SCANCODE_S] || keys[SDL_SCANCODE_LSHIFT];
+    }
+    if (owner(ARROWS) == player) {
+        dx += (float)keys[SDL_SCANCODE_RIGHT] - (float)keys[SDL_SCANCODE_LEFT];
+        down = down || keys[SDL_SCANCODE_DOWN];
+    }
+    for (int i = 0; i < MAX_PADS; i++) {
+        if (!pads[i].id || owner(FIRST_PAD + i) != player)
+            continue;
+        dx += pad_x(&pads[i]);
+        down = down || pad_down(&pads[i]);
     }
     dx = SDL_clamp(dx, -1.0f, 1.0f);
     p->moving = SDL_fabsf(dx) > 0.25f;
@@ -736,6 +790,7 @@ static void check_winner(void)
     if (robot.hp <= 0) {
         robot.hp = 0;
         state = YOU_WIN;
+        ended = frame;
         shake = 8;
         for (int i = 0; i < 6; i++)
             burst(robot_cx(), robot_cy(), 20, 140 + SDL_rand(80), 150, 160);
@@ -748,6 +803,7 @@ static void check_winner(void)
                 alive = true;
         if (!alive) {
             state = ROBOT_WINS;
+            ended = frame;
             shake = 6;
             for (int i = 0; i < player_count; i++)
                 if (players[i].hp <= 0)
@@ -1164,6 +1220,45 @@ static void life_bar(float x, float y, int hp, int max_hp, float shown, bool rig
     box(right_side ? x + 120 - now : x, y + 1, now, 7);
 }
 
+static cstr button_name(int device, SDL_GamepadButton button, cstr fallback)
+{
+    Pad* p = device >= FIRST_PAD ? &pads[device - FIRST_PAD] : NULL;
+    if (!p || !p->pad)
+        return fallback;
+    int label = SDL_GetGamepadButtonLabel(p->pad, button);
+    if (label == SDL_GAMEPAD_BUTTON_LABEL_A)
+        return "A";
+    if (label == SDL_GAMEPAD_BUTTON_LABEL_B)
+        return "B";
+    if (label == SDL_GAMEPAD_BUTTON_LABEL_X)
+        return "X";
+    if (label == SDL_GAMEPAD_BUTTON_LABEL_Y)
+        return "Y";
+    if (label == SDL_GAMEPAD_BUTTON_LABEL_CROSS)
+        return "Cross";
+    if (label == SDL_GAMEPAD_BUTTON_LABEL_CIRCLE)
+        return "Circle";
+    if (label == SDL_GAMEPAD_BUTTON_LABEL_SQUARE)
+        return "Square";
+    if (label == SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE)
+        return "Triangle";
+    return fallback;
+}
+
+static void controls_text(int device, char* line, size_t size)
+{
+    if (device == NOBODY)
+        SDL_snprintf(line, size, "press a button to join");
+    else if (device >= FIRST_PAD && !pads[device - FIRST_PAD].pad)
+        SDL_snprintf(line, size, "stick move  Up jump  Button hat");
+    else if (device >= FIRST_PAD)
+        SDL_snprintf(line, size, "stick move  %s jump  %s hat", button_name(device, SDL_GAMEPAD_BUTTON_SOUTH, "A"), button_name(device, SDL_GAMEPAD_BUTTON_WEST, "X"));
+    else if (device == WASD)
+        SDL_snprintf(line, size, "A/D move  W jump  F hat");
+    else
+        SDL_snprintf(line, size, "arrows move  Up jump  Space hat");
+}
+
 static void draw_hud(void)
 {
     color(255, 255, 255);
@@ -1188,13 +1283,29 @@ static void draw_hud(void)
     else if (state == ROBOT_WINS)
         centered("Robot wins!", 60);
     if (state != PLAYING) {
-        centered("Enter: fight again  Esc: quit", 76);
-        centered("C: choose another fighter", 88);
+        if (last_device >= FIRST_PAD) {
+            char line[48];
+            SDL_snprintf(line, sizeof line, "%s: fight again", button_name(last_device, SDL_GAMEPAD_BUTTON_SOUTH, "A"));
+            centered(line, 76);
+            SDL_snprintf(line, sizeof line, "%s: choose another fighter", button_name(last_device, SDL_GAMEPAD_BUTTON_NORTH, "Select"));
+            centered(line, 88);
+        } else {
+            centered("Enter: fight again  Esc: quit", 76);
+            centered("C: choose another fighter", 88);
+        }
     }
     color(200, 190, 220);
     if (player_count == 2) {
-        centered("P1: A/D move  W jump  F hat", H - 22);
-        centered("P2: arrows move  Up jump  Space hat  U: mute", H - 10);
+        for (int i = 0; i < 2; i++) {
+            char controls[40], line[48];
+            controls_text(slots[i], controls, sizeof controls);
+            SDL_snprintf(line, sizeof line, "%dP: %s", i + 1, controls);
+            centered(line, (float)(H - 22 + i * 12));
+        }
+    } else if (last_device >= FIRST_PAD) {
+        char line[40];
+        controls_text(last_device, line, sizeof line);
+        centered(line, H - 10);
     } else {
         centered("Arrows move  Up jump  Space hat  U mute", H - 10);
     }
@@ -1205,22 +1316,19 @@ static void text_around(cstr s, float center, float y)
     text(s, center - 4 * (float)SDL_strlen(s), y);
 }
 
-static void draw_choosing(void)
+static void fighter_text(int i, char* line, size_t size)
 {
-    draw_background();
-    color(255, 255, 255);
-    centered("ROBOT FIGHT: Choose your fighter", 2);
+    Look l = look_at(picks[i]);
+    SDL_snprintf(line, size, "%s %s", cloth_names[l.cloth], outfit_names[l.outfit]);
+}
+
+static void draw_solo_choice(void)
+{
     char line[48];
-    SDL_snprintf(line, sizeof line, "%s1: 1P%s  %s2: 2P%s  U: sound %s", player_count == 1 ? "[" : "",
-        player_count == 1 ? "]" : "", player_count == 2 ? "[" : "", player_count == 2 ? "]" : "",
-        sound_on ? "on" : "off");
-    color(200, 190, 220);
-    centered(line, 13);
-    color(30, 20, 50);
-    box(14, 22, 122, 122);
+    Look look = look_at(picks[0]);
     float bounce = SDL_fabsf(SDL_sinf((float)frame * 0.08f)) * 6;
     draw_fighter(look, 54, 52 - bounce, 3, true, 0, frame / 90 % 2 == 1);
-    SDL_snprintf(line, sizeof line, "%s %s", cloth_names[look.cloth], outfit_names[look.outfit]);
+    fighter_text(0, line, sizeof line);
     color(255, 220, 60);
     text_around(line, 75, 148);
     if (look.accessory == NOTHING)
@@ -1228,56 +1336,107 @@ static void draw_choosing(void)
     else
         SDL_snprintf(line, sizeof line, "with %s", accessory_names[look.accessory]);
     text_around(line, 75, 158);
+}
+
+static void player_color(int i)
+{
+    if (i == 0)
+        color(255, 220, 60);
+    else
+        color(80, 220, 255);
+}
+
+static void draw_duo_choice(void)
+{
+    char line[48];
+    for (int i = 0; i < 2; i++) {
+        float center = 45 + (float)i * 60;
+        player_color(i);
+        text_around(i ? "2P" : "1P", center, 26);
+        if (slots[i] == NOBODY) {
+            color(200, 190, 220);
+            text_around("press", center, 68);
+            text_around("a", center, 78);
+            text_around("button", center, 88);
+            continue;
+        }
+        if (slots[i] >= FIRST_PAD)
+            SDL_snprintf(line, sizeof line, "PAD %d", slots[i] - FIRST_PAD + 1);
+        else
+            SDL_snprintf(line, sizeof line, "%s", is_keys(slots[1 - i]) || slots[1 - i] == NOBODY ? (slots[i] == WASD ? "WASD" : "ARROWS") : "KEYS");
+        text_around(line, center, 121);
+        float bounce = ready[i] ? 0 : SDL_fabsf(SDL_sinf((float)(frame + i * 20) * 0.08f)) * 5;
+        draw_fighter(look_at(picks[i]), center - 14, 55 - bounce, 2, i == 0, 0, ready[i]);
+        if (ready[i]) {
+            color(120, 255, 120);
+            text_around("READY!", center, 132);
+        }
+        char name[40];
+        fighter_text(i, name, sizeof name);
+        SDL_snprintf(line, sizeof line, "%dP %s", i + 1, name);
+        player_color(i);
+        text(line, 3, (float)(148 + i * 10));
+    }
+}
+
+static void draw_choosing(void)
+{
+    draw_background();
+    color(255, 255, 255);
+    centered(player_count == 2 ? "ROBOT FIGHT: Choose your fighters" : "ROBOT FIGHT: Choose your fighter", 2);
+    char line[48];
+    bool with_pad = last_device >= FIRST_PAD;
+    if (with_pad)
+        SDL_snprintf(line, sizeof line, "%s  %s  Select: %s", player_count == 1 ? "[1P]" : "1P", player_count == 2 ? "[2P]" : "2P", player_count == 1 ? "two players" : "one player");
+    else
+        SDL_snprintf(line, sizeof line, "%s1: 1P%s  %s2: 2P%s  U: sound %s", player_count == 1 ? "[" : "",
+            player_count == 1 ? "]" : "", player_count == 2 ? "[" : "", player_count == 2 ? "]" : "",
+            sound_on ? "on" : "off");
+    color(200, 190, 220);
+    centered(line, 13);
+    color(30, 20, 50);
+    box(14, 22, 122, 122);
+    if (player_count == 2)
+        draw_duo_choice();
+    else
+        draw_solo_choice();
     color(20, 12, 34);
     box(168, 22, GRID * CELL_SIZE + 4, GRID * CELL_SIZE + 4);
     for (int i = 0; i < GRID * GRID; i++) {
         float x = 172 + (float)(i % GRID * CELL_SIZE), y = 26 + (float)(i / GRID * CELL_SIZE);
-        if (i == pick) {
-            color(255, frame / 8 % 2 ? 255 : 220, 60);
+        bool first = i == picks[0] && (player_count == 1 || slots[0] != NOBODY);
+        bool second = i == picks[1] && player_count == 2 && slots[1] != NOBODY;
+        if (first) {
+            color(255, frame / 8 % 2 && !ready[0] ? 255 : 220, 60);
             box(x - 2, y - 2, 24, 24);
+        }
+        if (second) {
+            color(80, frame / 8 % 2 && !ready[1] ? 255 : 220, 255);
+            box(first ? x + 10 : x - 2, y - 2, first ? 12 : 24, 24);
         }
         draw_icon(look_at(i), x, y);
     }
     color(200, 190, 220);
-    centered("Arrows/stick: choose  Enter/A: fight", H - 10);
-}
-
-static void move_pick(int dx, int dy);
-
-static int stick_x, stick_y;
-
-static void stick_pick(int axis, int value)
-{
-    int* held = axis == 0 ? &stick_x : &stick_y;
-    int dir = value > 16000 ? 1 : value < -16000 ? -1 : SDL_abs(value) < 8000 ? 0 : *held;
-    if (dir != *held && dir != 0 && state == CHOOSING) {
-        if (axis == 0)
-            move_pick(dir, 0);
-        else
-            move_pick(0, dir);
+    if (player_count == 1 && with_pad) {
+        SDL_snprintf(line, sizeof line, "Stick: choose  %s: fight", button_name(last_device, SDL_GAMEPAD_BUTTON_SOUTH, "A"));
+        centered(line, H - 10);
+    } else if (player_count == 1) {
+        centered("Arrows/WASD: choose  Enter: fight", H - 10);
+    } else if (with_pad) {
+        SDL_snprintf(line, sizeof line, "%s: ready  %s: back", button_name(last_device, SDL_GAMEPAD_BUTTON_SOUTH, "A"), button_name(last_device, SDL_GAMEPAD_BUTTON_EAST, "B"));
+        centered(line, H - 10);
+    } else {
+        centered("F or Space: ready  Backspace: back", H - 10);
     }
-    *held = dir;
 }
 
-static void hat_pick(int hat)
+static void move_pick(int player, int dx, int dy)
 {
-    if (state != CHOOSING)
+    if (ready[player])
         return;
-    if (hat & SDL_HAT_UP)
-        move_pick(0, -1);
-    else if (hat & SDL_HAT_DOWN)
-        move_pick(0, 1);
-    else if (hat & SDL_HAT_LEFT)
-        move_pick(-1, 0);
-    else if (hat & SDL_HAT_RIGHT)
-        move_pick(1, 0);
-}
-
-static void move_pick(int dx, int dy)
-{
+    int pick = picks[player];
     int col = (pick % GRID + dx + GRID) % GRID, row = (pick / GRID + dy + GRID) % GRID;
-    pick = row * GRID + col;
-    look = look_at(pick);
+    picks[player] = row * GRID + col;
     sound(DRUMS, dx ? 76 : 77, 70);
 }
 
@@ -1285,11 +1444,291 @@ static void begin_choosing(void)
 {
     state = CHOOSING;
     paused = false;
+    ready[0] = ready[1] = false;
     if (stream && sound_on)
         SDL_ResumeAudioStreamDevice(stream);
-    look = look_at(pick);
     for (Bit* p : bits)
         p->life = 0;
+}
+
+static void set_players(int count)
+{
+    if (state != CHOOSING || count == player_count)
+        return;
+    player_count = count;
+    slots[0] = slots[1] = NOBODY;
+    ready[0] = ready[1] = false;
+}
+
+static bool join(int device)
+{
+    if (owner(device) >= 0)
+        return false;
+    for (int i = 0; i < 2; i++) {
+        if (slots[i] == NOBODY) {
+            slots[i] = device;
+            sound(DRUMS, 49, 80);
+            return true;
+        }
+    }
+    if (state == CHOOSING && device >= FIRST_PAD && is_keys(slots[0]) && is_keys(slots[1]) && !ready[1]) {
+        slots[1] = device;
+        sound(DRUMS, 49, 80);
+        return true;
+    }
+    return false;
+}
+
+static void leave(int player)
+{
+    if (player_count == 1 || player < 0)
+        return;
+    if (ready[player])
+        ready[player] = false;
+    else
+        slots[player] = NOBODY;
+}
+
+static void leave_keys(void)
+{
+    int player = is_keys(slots[1]) ? 1 : is_keys(slots[0]) ? 0 : -1;
+    if (player == 1 && is_keys(slots[0]) && ready[0] && !ready[1])
+        player = 0;
+    leave(player);
+}
+
+static void confirm(int player)
+{
+    if (player_count == 2) {
+        ready[player] = true;
+        sound(DRUMS, 76, 100);
+        if (!ready[0] || !ready[1])
+            return;
+    }
+    reset();
+}
+
+static void act_choosing(int device, int action)
+{
+    if (action == PLAYERS) {
+        set_players(3 - player_count);
+        if (player_count == 2)
+            join(device);
+        return;
+    }
+    if (action == CHOOSE || (action != LEAVE && join(device)))
+        return;
+    int player = owner(device);
+    if (player < 0)
+        return;
+    switch (action) {
+    case UP:
+        move_pick(player, 0, -1);
+    case DOWN:
+        move_pick(player, 0, 1);
+    case LEFT:
+        move_pick(player, -1, 0);
+    case RIGHT:
+        move_pick(player, 1, 0);
+    case LEAVE:
+        leave(player);
+    default:
+        confirm(player);
+    }
+}
+
+static void act_playing(int device, int action)
+{
+    if ((action == JUMP || action == HAT || action == START) && join(device))
+        return;
+    int player = owner(device);
+    if (action == START)
+        toggle_pause();
+    else if (player < 0 || paused || players[player].hp <= 0)
+        return;
+    else if (action == UP || action == JUMP)
+        jump(&players[player]);
+    else if ((action == HAT || action == LEAVE) && intro == 0)
+        throw_hat(&players[player]);
+}
+
+static void act(int device, int action)
+{
+    last_device = device;
+    if (state == CHOOSING)
+        act_choosing(device, action);
+    else if (state == PLAYING)
+        act_playing(device, action);
+    else if (action == CHOOSE || action == PLAYERS)
+        begin_choosing();
+    else if ((action == JUMP || action == HAT || action == START) && frame - ended > END_DELAY)
+        reset();
+}
+
+static int find_pad(SDL_JoystickID id)
+{
+    for (int i = 0; i < MAX_PADS; i++)
+        if (pads[i].id == id)
+            return i;
+    return -1;
+}
+
+static void add_pad(SDL_JoystickID id, bool gamepad)
+{
+    int i = find_pad(0);
+    if (i < 0 || find_pad(id) >= 0)
+        return;
+    Pad p = { 0 };
+    if (gamepad)
+        p.pad = SDL_OpenGamepad(id);
+    else
+        p.joy = SDL_OpenJoystick(id);
+    if (!p.pad && !p.joy)
+        return;
+    p.id = id;
+    pads[i] = p;
+    if (state == PLAYING && player_count == 2)
+        join(FIRST_PAD + i);
+}
+
+static void close_pad(Pad* p)
+{
+    if (p->pad)
+        SDL_CloseGamepad(p->pad);
+    if (p->joy)
+        SDL_CloseJoystick(p->joy);
+    *p = (Pad) { 0 };
+}
+
+static void remove_pad(SDL_JoystickID id)
+{
+    int i = find_pad(id), device = FIRST_PAD + i;
+    if (i < 0)
+        return;
+    bool used = player_count == 1 && last_device == device;
+    for (int k = 0; k < 2; k++) {
+        if (slots[k] == device) {
+            slots[k] = NOBODY;
+            ready[k] = false;
+            used = true;
+        }
+    }
+    close_pad(&pads[i]);
+    if (last_device == device)
+        last_device = ARROWS;
+    if (used && !paused)
+        toggle_pause();
+}
+
+static void close_pads(void)
+{
+    for (int i = 0; i < MAX_PADS; i++)
+        close_pad(&pads[i]);
+}
+
+static void pad_stick(int i, int axis, int value)
+{
+    Pad* p = &pads[i];
+    int* held = axis == 0 ? &p->stick_x : &p->stick_y;
+    int dir = value > 16000 ? 1 : value < -16000 ? -1 : SDL_abs(value) < 8000 ? 0 : *held;
+    if (dir == *held)
+        return;
+    *held = dir;
+    if (dir == 0)
+        return;
+    if (state == CHOOSING)
+        act(FIRST_PAD + i, axis == 0 ? (dir > 0 ? RIGHT : LEFT) : (dir > 0 ? DOWN : UP));
+    else if (p->joy && axis == 1 && dir < 0)
+        act(FIRST_PAD + i, UP);
+    else
+        last_device = FIRST_PAD + i;
+}
+
+static void pad_hat(int i, Uint8 hat)
+{
+    Uint8 pressed = hat & ~pads[i].hat;
+    pads[i].hat = hat;
+    if (pressed & SDL_HAT_UP)
+        act(FIRST_PAD + i, UP);
+    if (pressed & SDL_HAT_DOWN)
+        act(FIRST_PAD + i, DOWN);
+    if (pressed & SDL_HAT_LEFT)
+        act(FIRST_PAD + i, LEFT);
+    if (pressed & SDL_HAT_RIGHT)
+        act(FIRST_PAD + i, RIGHT);
+}
+
+static void joystick_button(int i, int button)
+{
+    if (button == 8)
+        act(FIRST_PAD + i, PLAYERS);
+    else if (button == 9)
+        act(FIRST_PAD + i, START);
+    else
+        act(FIRST_PAD + i, HAT);
+}
+
+static void gamepad_button(int i, int button)
+{
+    int device = FIRST_PAD + i;
+    switch (button) {
+    case SDL_GAMEPAD_BUTTON_DPAD_UP:
+        act(device, UP);
+    case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
+        act(device, DOWN);
+    case SDL_GAMEPAD_BUTTON_DPAD_LEFT:
+        act(device, LEFT);
+    case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:
+        act(device, RIGHT);
+    case SDL_GAMEPAD_BUTTON_SOUTH:
+        act(device, JUMP);
+    case SDL_GAMEPAD_BUTTON_WEST:
+        act(device, HAT);
+    case SDL_GAMEPAD_BUTTON_EAST:
+        act(device, LEAVE);
+    case SDL_GAMEPAD_BUTTON_NORTH:
+        act(device, CHOOSE);
+    case SDL_GAMEPAD_BUTTON_START:
+        act(device, START);
+    case SDL_GAMEPAD_BUTTON_BACK:
+        act(device, PLAYERS);
+    }
+}
+
+static bool play_key(SDL_Scancode code)
+{
+    switch (code) {
+    case SDL_SCANCODE_W:
+        act(WASD, UP);
+    case SDL_SCANCODE_S:
+        act(WASD, DOWN);
+    case SDL_SCANCODE_A:
+        act(WASD, LEFT);
+    case SDL_SCANCODE_D:
+        act(WASD, RIGHT);
+    case SDL_SCANCODE_F:
+    case SDL_SCANCODE_G:
+    case SDL_SCANCODE_X:
+    case SDL_SCANCODE_LCTRL:
+        act(WASD, HAT);
+    case SDL_SCANCODE_UP:
+        act(ARROWS, UP);
+    case SDL_SCANCODE_DOWN:
+        act(ARROWS, DOWN);
+    case SDL_SCANCODE_LEFT:
+        act(ARROWS, LEFT);
+    case SDL_SCANCODE_RIGHT:
+        act(ARROWS, RIGHT);
+    case SDL_SCANCODE_SPACE:
+    case SDL_SCANCODE_RCTRL:
+    case SDL_SCANCODE_RETURN:
+    case SDL_SCANCODE_KP_ENTER:
+    case SDL_SCANCODE_KP_0:
+        act(ARROWS, HAT);
+    default:
+        return false;
+    }
+    return true;
 }
 
 static int fail(cstr what)
@@ -1313,20 +1752,10 @@ int main(void)
     SDL_SetRenderVSync(ren, 1);
     SDL_HideCursor();
 
-    SDL_Gamepad* pad = NULL;
-    defer
-    {
-        if (pad)
-            SDL_CloseGamepad(pad);
-    }
-    SDL_Joystick* joy = NULL;
-    defer
-    {
-        if (joy)
-            SDL_CloseJoystick(joy);
-    }
+    defer close_pads();
 
-    pick = SDL_rand(GRID * GRID);
+    picks[0] = SDL_rand(GRID * GRID);
+    picks[1] = (picks[0] + GRID * GRID / 2) % (GRID * GRID);
     begin_choosing();
     const Uint64 step = SDL_NS_PER_SECOND / 60;
     Uint64 prev = SDL_GetTicksNS(), lag = 0;
@@ -1339,107 +1768,49 @@ int main(void)
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_EVENT_QUIT) {
                 running = false;
-            } else if (event.type == SDL_EVENT_GAMEPAD_ADDED && !pad) {
-                pad = SDL_OpenGamepad(event.gdevice.which);
-            } else if (event.type == SDL_EVENT_GAMEPAD_REMOVED && pad && SDL_GetGamepadID(pad) == event.gdevice.which) {
-                SDL_CloseGamepad(pad);
-                pad = NULL;
-            } else if (event.type == SDL_EVENT_JOYSTICK_ADDED && !joy && !SDL_IsGamepad(event.jdevice.which)) {
-                joy = SDL_OpenJoystick(event.jdevice.which);
-            } else if (event.type == SDL_EVENT_JOYSTICK_REMOVED && joy && SDL_GetJoystickID(joy) == event.jdevice.which) {
-                SDL_CloseJoystick(joy);
-                joy = NULL;
-            } else if (event.type == SDL_EVENT_JOYSTICK_AXIS_MOTION && joy && event.jaxis.which == SDL_GetJoystickID(joy) && event.jaxis.axis < 2) {
-                stick_pick(event.jaxis.axis, event.jaxis.value);
-            } else if (event.type == SDL_EVENT_JOYSTICK_HAT_MOTION && joy && event.jhat.which == SDL_GetJoystickID(joy)) {
-                hat_pick(event.jhat.value);
-            } else if (event.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN && joy && event.jbutton.which == SDL_GetJoystickID(joy)) {
-                if (state == CHOOSING)
-                    reset();
+            } else if (event.type == SDL_EVENT_GAMEPAD_ADDED) {
+                add_pad(event.gdevice.which, true);
+            } else if (event.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(event.jdevice.which)) {
+                add_pad(event.jdevice.which, false);
+            } else if (event.type == SDL_EVENT_JOYSTICK_REMOVED) {
+                remove_pad(event.jdevice.which);
+            } else if (event.type == SDL_EVENT_JOYSTICK_AXIS_MOTION) {
+                int i = find_pad(event.jaxis.which);
+                if (i >= 0 && pads[i].joy && event.jaxis.axis < 2)
+                    pad_stick(i, event.jaxis.axis, event.jaxis.value);
+            } else if (event.type == SDL_EVENT_JOYSTICK_HAT_MOTION) {
+                int i = find_pad(event.jhat.which);
+                if (i >= 0 && pads[i].joy)
+                    pad_hat(i, event.jhat.value);
+            } else if (event.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN) {
+                int i = find_pad(event.jbutton.which);
+                if (i >= 0 && pads[i].joy)
+                    joystick_button(i, event.jbutton.button);
             } else if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
-                if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX || event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY)
-                    stick_pick(event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX ? 0 : 1, event.gaxis.value);
+                int i = find_pad(event.gaxis.which);
+                if (i >= 0 && (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX || event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY))
+                    pad_stick(i, event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX ? 0 : 1, event.gaxis.value);
             } else if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
-                int button = event.gbutton.button;
-                if (state == CHOOSING) {
-                    if (button == SDL_GAMEPAD_BUTTON_DPAD_UP)
-                        move_pick(0, -1);
-                    else if (button == SDL_GAMEPAD_BUTTON_DPAD_DOWN)
-                        move_pick(0, 1);
-                    else if (button == SDL_GAMEPAD_BUTTON_DPAD_LEFT)
-                        move_pick(-1, 0);
-                    else if (button == SDL_GAMEPAD_BUTTON_DPAD_RIGHT)
-                        move_pick(1, 0);
-                    else if (button == SDL_GAMEPAD_BUTTON_SOUTH || button == SDL_GAMEPAD_BUTTON_START)
-                        reset();
-                    else if (button == SDL_GAMEPAD_BUTTON_BACK)
-                        player_count = 3 - player_count;
-                } else if (state == PLAYING) {
-                    if (button == SDL_GAMEPAD_BUTTON_START)
-                        toggle_pause();
-                    else if (!paused && button == SDL_GAMEPAD_BUTTON_SOUTH)
-                        jump(&players[0]);
-                    else if (!paused && (button == SDL_GAMEPAD_BUTTON_WEST || button == SDL_GAMEPAD_BUTTON_EAST) && intro == 0)
-                        throw_hat(&players[0]);
-                } else if (button == SDL_GAMEPAD_BUTTON_NORTH || button == SDL_GAMEPAD_BUTTON_BACK) {
-                    begin_choosing();
-                } else if (button == SDL_GAMEPAD_BUTTON_SOUTH || button == SDL_GAMEPAD_BUTTON_START) {
-                    reset();
-                }
+                int i = find_pad(event.gbutton.which);
+                if (i >= 0)
+                    gamepad_button(i, event.gbutton.button);
             } else if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
+                if (event.key.scancode == SDL_SCANCODE_RETURN && event.key.mod & SDL_KMOD_ALT) {
+                    SDL_SetWindowFullscreen(window, !(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN));
+                    continue;
+                }
+                if (play_key(event.key.scancode))
+                    continue;
                 switch (event.key.key) {
                 case SDLK_ESCAPE:
                     running = false;
-                case SDLK_RETURN:
-                    if (event.key.mod & SDL_KMOD_ALT)
-                        SDL_SetWindowFullscreen(window, !(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN));
-                    else if (state != PLAYING)
-                        reset();
-                case SDLK_SPACE:
-                case SDLK_X:
-                case SDLK_LCTRL:
+                case SDLK_BACKSPACE:
                     if (state == CHOOSING)
-                        reset();
-                    else if (state == PLAYING && !paused && intro == 0) {
-                        if (player_count == 2)
-                            throw_hat(&players[1]);
-                        else
-                            throw_hat(&players[0]);
-                    }
-                case SDLK_F:
-                    if (state == PLAYING && !paused && intro == 0)
-                        throw_hat(&players[0]);
-                case SDLK_UP:
-                    if (state == CHOOSING)
-                        move_pick(0, -1);
-                    else if (state == PLAYING && !paused) {
-                        if (player_count == 2)
-                            jump(&players[1]);
-                        else
-                            jump(&players[0]);
-                    }
-                case SDLK_W:
-                    if (state == CHOOSING)
-                        move_pick(0, -1);
-                    else if (state == PLAYING && !paused)
-                        jump(&players[0]);
-                case SDLK_DOWN:
-                    if (state == CHOOSING)
-                        move_pick(0, 1);
-                case SDLK_LEFT:
-                case SDLK_A:
-                    if (state == CHOOSING)
-                        move_pick(-1, 0);
-                case SDLK_RIGHT:
-                case SDLK_D:
-                    if (state == CHOOSING)
-                        move_pick(1, 0);
+                        leave_keys();
                 case SDLK_1:
-                    if (state == CHOOSING)
-                        player_count = 1;
+                    set_players(1);
                 case SDLK_2:
-                    if (state == CHOOSING)
-                        player_count = 2;
+                    set_players(2);
                 case SDLK_P:
                     toggle_pause();
                 case SDLK_U:
@@ -1463,12 +1834,8 @@ int main(void)
                 sound(DRUMS, 49, 110);
             const bool* keys = SDL_GetKeyboardState(NULL);
             if (state != ROBOT_WINS) {
-                if (player_count == 2) {
-                    update_player(&players[0], keys, pad, 1);
-                    update_player(&players[1], keys, NULL, 2);
-                } else {
-                    update_player(&players[0], keys, pad, 0);
-                }
+                for (int i = 0; i < player_count; i++)
+                    update_player(i, keys);
             }
             if (state != YOU_WIN)
                 update_robot();
